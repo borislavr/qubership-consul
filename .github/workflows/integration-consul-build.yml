@@ -2,23 +2,26 @@ name: Consul Integration Build
 run-name: "Event: Tag ${{ github.event.client_payload.tag }} from ${{ github.event.client_payload.repo }}  #${{ github.run_number }}"
 
 permissions:
-  contents: write
-  packages: write
-  actions: read
+  contents: read
 
 on:
   repository_dispatch:
     types: [integration-consul-built]
 
 env:
-  EVENT_TAG: ${{ github.event.client_payload.tag }}
   EVENT_BASE_IMAGE: ${{ github.event.client_payload.base_image }}
-  EVENT_OWNER: ${{ github.event.client_payload.owner }}
+  EVENT_TAG: ${{ github.event.client_payload.tag }}
+  EVENT_PATCHED_TAG: ${{ github.event.client_payload.patched_tag }}
   EVENT_REPO: ${{ github.event.client_payload.repo }}
-  BRANCH: "feature/consul-patched"
+  EVENT_OWNER: ${{ github.event.client_payload.owner }}
+  EVENT_TARGET_BRANCH: ${{ github.event.client_payload.target_branch }}
+  EVENT_FORCE_CREATE: ${{ github.event.client_payload.force_create }}
+  TECH_BRANCH: feature/integration-build
 
 jobs:
   update-image-reference:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     outputs:
       TARGET_BRANCH: ${{ steps.update_image.outputs.target_branch }}
@@ -28,10 +31,10 @@ jobs:
     steps:
       - name: Check payload
         run: |
-          echo "TAG=${{ env.EVENT_TAG }}"
-          echo "BASE_IMAGE=${{ env.EVENT_BASE_IMAGE }}"
-          echo "OWNER=${{ env.EVENT_OWNER }}"
-          echo "REPO_NAME=${{ env.EVENT_REPO }}"
+          echo "TAG=${EVENT_TAG}"
+          echo "BASE_IMAGE=${EVENT_BASE_IMAGE}"
+          echo "OWNER=${EVENT_OWNER}"
+          echo "REPO_NAME=${EVENT_REPO}"
 
       - name: Checkout
         uses: actions/checkout@v5
@@ -39,18 +42,24 @@ jobs:
           ref: ${{ env.BRANCH }}
           fetch-depth: 0
 
-      - name: Update image reference
+      - name: Create/update tech branch and update image
         id: update_image
         run: |
-          IMAGE=${{ env.EVENT_BASE_IMAGE }}
-          BRANCH=${{ env.BRANCH }}
-          echo "target_branch=${BRANCH}" >> "$GITHUB_OUTPUT"
-
+          # TECH_BRANCH="${{ env.TECH_BRANCH }}"
+          TARGET_BRANCH="${EVENT_TARGET_BRANCH}"
+          IMAGE="${EVENT_BASE_IMAGE}"
           FILE="charts/helm/consul-service/values.yaml"
 
+          git fetch origin "$TARGET_BRANCH"
+
+          echo "Resetting $TECH_BRANCH to origin/$TARGET_BRANCH"
+
+          git checkout -B "$TECH_BRANCH" "origin/$TARGET_BRANCH"
+          git push origin "$TECH_BRANCH" --force
+          echo "target_branch=$TECH_BRANCH" >> "$GITHUB_OUTPUT"
+
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]qubership.com"
-          git checkout -B "$BRANCH"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
 
           echo "Updating Consul image to: $IMAGE"
           sed -i "0,/^  image: \".*\"/s|^  image: \".*\"|  image: \"$IMAGE\"|" "$FILE"
@@ -60,6 +69,7 @@ jobs:
 
           if git diff --quiet "$FILE"; then
             echo "No changes detected."
+            echo "target_branch=$TECH_BRANCH" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -117,7 +127,7 @@ jobs:
     with:
       service_branch: "${{ needs.update-image-reference.outputs.TARGET_BRANCH }}"
       versions_file: ".github/versions.yaml"
-      pipeline_branch: "d45ea797961a4886faeb675da5d75de90c2bd8c0" #this value must match the value after '@' in 'uses'
+      pipeline_branch: "247c69038e00f2a9e283412e902555f84b16dab2" # v1.8.0 renovate: depName=Netcracker/qubership-test-pipelines
     secrets:
       AWS_S3_ACCESS_KEY_ID: ${{ secrets.AWS_S3_ACCESS_KEY_ID }}
       AWS_S3_ACCESS_KEY_SECRET: ${{ secrets.AWS_S3_ACCESS_KEY_SECRET }}

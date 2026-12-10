@@ -1,0 +1,55 @@
+name: PR template consistency
+
+# Keeps .github/PULL_REQUEST_TEMPLATE.md and .github/pr-lint.config.json in
+# sync. On a pull request the proposed versions are checked as data, while the
+# linter itself still runs from the trusted base revision.
+
+on:
+  pull_request:
+    paths:
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/pr-lint.config.json'
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/pr-lint.config.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-template-consistency-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify template
+    runs-on: ubuntu-latest
+    steps:
+      # Action code, config and template from the base revision: trusted code.
+      - name: Checkout base revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+
+      # The versions proposed by the pull request, checked out as data only.
+      # Nothing from this directory is executed.
+      - name: Checkout pull request files
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          path: pr-head
+          persist-credentials: false
+
+      - name: Verify template against config
+        uses: borislavr/qubership-workflow-hub/actions/pr-body-lint@main
+        with:
+          mode: verify-template
+          # If the config points to a non-default template path, adjust the
+          # template input below accordingly.
+          config: ${{ github.event_name == 'pull_request' && 'pr-head/.github/pr-lint.config.json' || '.github/pr-lint.config.json' }}
+          template: ${{ github.event_name == 'pull_request' && 'pr-head/.github/PULL_REQUEST_TEMPLATE.md' || '.github/PULL_REQUEST_TEMPLATE.md' }}
