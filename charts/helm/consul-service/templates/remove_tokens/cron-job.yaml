@@ -1,4 +1,6 @@
 {{- if (eq (include "remove-tokens.enabled" .) "true") }}
+{{- $removeTokensPodSecretsMount := include "consul.podSecretsMountPath" (dict "service" "remove-tokens") -}}
+{{- $aclBootstrapSecretKey := include "consul.aclBootstrapSecretKey" . -}}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -15,10 +17,20 @@ spec:
   successfulJobsHistoryLimit: 0
   failedJobsHistoryLimit: 1
   jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ template "consul.fullname" . }}-remove-tokens
+        component: remove-tokens
     spec:
       backoffLimit: 2
       activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 300
       template:
+        metadata:
+          labels:
+            {{- include "consul-service.defaultLabels" . | nindent 12 }}
+            app.kubernetes.io/name: {{ template "consul.fullname" . }}-remove-tokens
+            component: remove-tokens
         spec:
           restartPolicy: Never
           serviceAccountName: consul-remove-tokens
@@ -28,6 +40,22 @@ spec:
 {{- with .Values.consulAclConfigurator.removeTokens.securityContext }}
 {{ toYaml . | nindent 12 }}
 {{- end }}
+          volumes:
+            - name: remove-tokens-pod-secrets
+              secret:
+                secretName: {{ include "consul.aclBootstrapSecretName" . }}
+                defaultMode: 420
+                items:
+                  - key: {{ $aclBootstrapSecretKey }}
+                    path: CONSUL_HTTP_TOKEN
+            {{- if .Values.global.tls.enabled }}
+            - name: consul-ca-cert
+              secret:
+                secretName: {{ template "consul.caCertSecretName" . }}
+                items:
+                  - key: {{ default "tls.crt" .Values.global.tls.caCert.secretKey }}
+                    path: tls.crt
+            {{- end }}
           containers:
             - name: remove-tokens
               image: {{ template "remove-tokens.image" . }}
@@ -40,27 +68,25 @@ spec:
                   value: "{{ template "consul.fullname" . }}-server"
                 - name: CONSUL_PORT
                   value: "{{ coalesce .Values.consulAclConfigurator.consul.port (include "consul.port" .) }}"
-                - name: AUTH_METHOD
-                  value: "{{ template "consul.fullname" . }}-consul-k8s-component-auth-method"
                 - name: CONSUL_NAMESPACE
                   valueFrom:
                     fieldRef:
                       fieldPath: metadata.namespace
-                {{- if .Values.global.acls.manageSystemACLs }}
-                - name: CONSUL_HTTP_TOKEN
-                  valueFrom:
-                    secretKeyRef:
-                      {{- if (and .Values.global.acls.bootstrapToken.secretName .Values.global.acls.bootstrapToken.secretKey) }}
-                      name: "{{ .Values.global.acls.bootstrapToken.secretName }}"
-                      key: "{{ .Values.global.acls.bootstrapToken.secretKey }}"
-                      {{- else if (and .Values.global.acls.replicationToken.secretName .Values.global.acls.replicationToken.secretKey) }}
-                      name: "{{ .Values.global.acls.replicationToken.secretName }}"
-                      key: "{{ .Values.global.acls.replicationToken.secretKey }}"
-                      {{- else }}
-                      name: "{{ template "consul.fullname" . }}-bootstrap-acl-token"
-                      key: "token"
-                      {{- end}}
-                    {{- end}}
+                {{- if .Values.global.tls.enabled }}
+                - name: CONSUL_USE_TLS
+                  value: "true"
+                - name: CONSUL_CACERT_FILE
+                  value: "/consul/tls/ca/tls.crt"
+                {{- end }}
+              volumeMounts:
+                - name: remove-tokens-pod-secrets
+                  mountPath: {{ $removeTokensPodSecretsMount }}
+                  readOnly: true
+                {{- if .Values.global.tls.enabled }}
+                - name: consul-ca-cert
+                  mountPath: /consul/tls/ca/
+                  readOnly: true
+                {{- end }}
               securityContext:
                 {{- include "consul.globalContainerSecurityContext" . | nindent 16 }}
 {{- end }}

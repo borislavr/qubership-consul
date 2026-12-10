@@ -6,10 +6,10 @@ ${ALERT_RETRY_TIME}                      5min
 ${ALERT_RETRY_INTERVAL}                  1s
 
 *** Settings ***
-Library  MonitoringLibrary  host=%{PROMETHEUS_URL}
-...                         username=%{PROMETHEUS_USER}
-...                         password=%{PROMETHEUS_PASSWORD}
 Resource  ../../shared/keywords.robot
+Library  MonitoringLibrary  host=%{PROMETHEUS_URL}
+...                         username=${PROMETHEUS_USER}
+...                         password=${PROMETHEUS_PASSWORD}
 
 *** Keywords ***
 Check That Prometheus Alert Is Active
@@ -25,7 +25,7 @@ Check That Prometheus Alert Is Inactive
 Get Leader IP
     ${leader}=  Get Leader
     ${resp} =  Delete Port  ${leader}
-    [Return]  ${resp}
+    RETURN  ${resp}
 
 Check Servers Readiness
     ${replicas}=  Get Stateful Set Replicas Count  ${CONSUL_HOST}  ${CONSUL_NAMESPACE}
@@ -56,7 +56,8 @@ Delete Server Pods
 *** Test Cases ***
 Consul Does Not Exist Alert
     [Tags]  alerts  consul_does_not_exist_alert
-    Check That Prometheus Alert Is Inactive  ${CONSUL_DOES_NOT_EXIST_ALERT_NAME}
+    Wait Until Keyword Succeeds  ${ALERT_RETRY_TIME}  ${ALERT_RETRY_INTERVAL}
+    ...  Check That Prometheus Alert Is Inactive  ${CONSUL_DOES_NOT_EXIST_ALERT_NAME}
     ${replicas}=  Get Stateful Set Replicas Count  ${CONSUL_HOST}  ${CONSUL_NAMESPACE}
     Pass Execution If  ${replicas} < 3  Consul cluster has less than 3 servers
     Set Replicas For Stateful Set  ${CONSUL_HOST}  ${CONSUL_NAMESPACE}  0

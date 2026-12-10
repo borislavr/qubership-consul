@@ -15,13 +15,18 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
-	"github.com/Netcracker/consul-acl-configurator/consul-acl-configurator-operator/util"
 	"os"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	"strconv"
 	"strings"
+
+	"github.com/Netcracker/consul-acl-configurator/consul-acl-configurator-operator/util"
+	"k8s.io/apimachinery/pkg/fields"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -33,9 +38,10 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	qubershiporgv1 "github.com/Netcracker/consul-acl-configurator/consul-acl-configurator-operator/api/v1alpha1"
+	qubershiporgv1 "github.com/Netcracker/consul-acl-configurator/consul-acl-configurator-operator/api/v1"
 	"github.com/Netcracker/consul-acl-configurator/consul-acl-configurator-operator/controllers"
 	//+kubebuilder:scaffold:imports
 )
@@ -92,9 +98,18 @@ func main() {
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionID:        fmt.Sprintf("consulacls.%s.netcracker.com", ownNamespace),
 		LeaderElectionNamespace: ownNamespace,
+		// Release the lease on shutdown so that the new pod of a rolling update takes over
+		// without waiting for the lease to expire. The process exits right after the manager stops.
+		LeaderElectionReleaseOnCancel: true,
 	}
 
-	configureMgrNamespaces(&mgrOptions, watchNamespaces, ownNamespace)
+	strictNamespaceValidation, err := getStrictNamespaceValidation()
+	if err != nil {
+		setupLog.Error(err, "unable to read STRICT_NAMESPACE_VALIDATION")
+		os.Exit(1)
+	}
+
+	configureMgrNamespaces(&mgrOptions, watchNamespaces, ownNamespace, strictNamespaceValidation)
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOptions)
 	if err != nil {
@@ -106,8 +121,22 @@ func main() {
 		Client:           mgr.GetClient(),
 		Scheme:           mgr.GetScheme(),
 		ResourceVersions: map[string]string{},
+		OwnNamespace:     ownNamespace,
+
+		StrictNamespaceValidation: strictNamespaceValidation,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ConsulACL")
+		os.Exit(1)
+	}
+
+	if err = (&controllers.ConsulKVReconciler{
+		Client:       mgr.GetClient(),
+		Scheme:       mgr.GetScheme(),
+		OwnNamespace: ownNamespace,
+
+		StrictNamespaceValidation: strictNamespaceValidation,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ConsulKV")
 		os.Exit(1)
 	}
 
@@ -120,8 +149,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The auth method is written only by the leader, like the reconcilers: a runnable that does not
+	// implement LeaderElectionRunnable is started after the lease is acquired.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		controllers.EnsureApplicationsAuthMethodWithRetry(ctx)
+		return nil
+	})); err != nil {
+		setupLog.Error(err, "unable to add the auth method runnable")
+		os.Exit(1)
+	}
+
+	ctx := ctrl.SetupSignalHandler()
 	setupLog.Info("starting ConsulACL manager")
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running ConsulACL manager")
 		os.Exit(1)
 	}
@@ -131,7 +171,7 @@ func main() {
 func getWatchNamespace() (string, error) {
 	// WatchNamespaceEnvVar is the constant for env variable WATCH_NAMESPACE
 	// which specifies the Namespace to watch.
-	// An empty value means the operator is running with cluster scope.
+	// If the value is "*", the operator runs with cluster-wide scope.
 	var watchNamespaceEnvVar = "WATCH_NAMESPACE"
 
 	ns, found := os.LookupEnv(watchNamespaceEnvVar)
@@ -141,7 +181,60 @@ func getWatchNamespace() (string, error) {
 	return ns, nil
 }
 
-func configureMgrNamespaces(mgrOptions *ctrl.Options, namespace string, ownNamespace string) {
+// getStrictNamespaceValidation reads STRICT_NAMESPACE_VALIDATION. The default is false.
+func getStrictNamespaceValidation() (bool, error) {
+	value, found := os.LookupEnv("STRICT_NAMESPACE_VALIDATION")
+	if !found || strings.TrimSpace(value) == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(strings.TrimSpace(value))
+}
+
+func configureMgrNamespaces(mgrOptions *ctrl.Options, namespace string, ownNamespace string, strict bool) {
+	if strings.TrimSpace(namespace) == "*" {
+		// Cluster-wide watch: configure per-namespace cache filters for ConsulACL and
+		// ConsulKV so each operator only caches its own CRs. Requires the
+		// spec.operatorNamespace field of both kinds to be declared as
+		// CRD selectableFields (k8s >= 1.30).
+		//
+		// - ownNamespace: no field selector — the operator processes CRs here by default
+		//   (operatorNamespace typically absent for same-namespace deployments).
+		// - AllNamespaces: field selector so CRs from other namespaces are only cached when
+		//   operatorNamespace explicitly targets this operator.
+		//
+		// Without this, every operator would hold the full cluster's CR set in memory.
+		//
+		// In non-strict mode the operator also owns CRs without operatorNamespace in any
+		// namespace. A field selector can not express "equal or empty", so the filter is
+		// skipped and the owner predicate of the controllers selects the CRs instead.
+		if !strict {
+			return
+		}
+		mgrOptions.Cache.ByObject = map[client.Object]cache.ByObject{
+			&qubershiporgv1.ConsulACL{}: {
+				Namespaces: map[string]cache.Config{
+					ownNamespace: {},
+					cache.AllNamespaces: {
+						FieldSelector: fields.SelectorFromSet(fields.Set{
+							"spec.operatorNamespace": ownNamespace,
+						}),
+					},
+				},
+			},
+			&qubershiporgv1.ConsulKV{}: {
+				Namespaces: map[string]cache.Config{
+					ownNamespace: {},
+					cache.AllNamespaces: {
+						FieldSelector: fields.SelectorFromSet(fields.Set{
+							"spec.operatorNamespace": ownNamespace,
+						}),
+					},
+				},
+			},
+		}
+		return
+	}
+
 	namespaces := strings.Split(namespace, ",")
 	if !util.Contains(ownNamespace, namespaces) {
 		namespaces = append(namespaces, ownNamespace)
